@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 // Five-stage educational MIPS pipeline: IF, ID, EX, MEM, WB.
 // Instructions supported: R-type ADD/SUB/AND/OR/SLT, LW, SW, BEQ.
-// EX/MEM and MEM/WB forwarding, WB-to-ID bypass, load-use interlock.
+// No data hazard forwarding/stalling. The supplied program inserts spacing.
 // For this assignment, data-memory addresses are WORD INDICES (offsets 1,2,3).
 module mips_pipeline(input wire clk, input wire rst);
     reg [31:0] pc;
@@ -21,8 +21,8 @@ module mips_pipeline(input wire clk, input wire rst);
     wire [4:0] rd = ifid_instruction[15:11];
     wire [5:0] funct = ifid_instruction[5:0];
     wire [31:0] immediate = {{16{ifid_instruction[15]}}, ifid_instruction[15:0]};
-    wire [31:0] reg_a;
-    wire [31:0] reg_b;
+    wire [31:0] reg_a = (rs == 0) ? 32'b0 : regfile[rs];
+    wire [31:0] reg_b = (rt == 0) ? 32'b0 : regfile[rt];
     reg ctl_regwrite, ctl_memtoreg, ctl_memwrite, ctl_branch, ctl_alusrc, ctl_regdst;
     reg [2:0] ctl_alu;
 
@@ -60,22 +60,21 @@ module mips_pipeline(input wire clk, input wire rst);
 
     // ID/EX pipeline latch.
     reg [31:0] idex_pc4, idex_a, idex_b, idex_imm;
-    reg [4:0] idex_rs, idex_rt, idex_rd;
+    reg [4:0] idex_rt, idex_rd;
     reg idex_regwrite, idex_memtoreg, idex_memwrite, idex_branch;
     reg idex_alusrc, idex_regdst;
     reg [2:0] idex_alu;
 
     // EX: ALU, branch target, destination-register selection.
-    wire [31:0] forward_a, forward_b;
-    wire [31:0] alu_b = idex_alusrc ? idex_imm : forward_b;
+    wire [31:0] alu_b = idex_alusrc ? idex_imm : idex_b;
     reg [31:0] alu_result;
     always @* begin
         case (idex_alu)
-            3'b000: alu_result = forward_a & alu_b;
-            3'b001: alu_result = forward_a | alu_b;
-            3'b010: alu_result = forward_a + alu_b;
-            3'b110: alu_result = forward_a - alu_b;
-            3'b111: alu_result = ($signed(forward_a) < $signed(alu_b)) ? 32'd1 : 32'd0;
+            3'b000: alu_result = idex_a & alu_b;
+            3'b001: alu_result = idex_a | alu_b;
+            3'b010: alu_result = idex_a + alu_b;
+            3'b110: alu_result = idex_a - alu_b;
+            3'b111: alu_result = ($signed(idex_a) < $signed(alu_b)) ? 32'd1 : 32'd0;
             default: alu_result = 0;
         endcase
     end
@@ -99,29 +98,12 @@ module mips_pipeline(input wire clk, input wire rst);
     // WB: select result and write register file.
     wire [31:0] wb_value = memwb_memtoreg ? memwb_read_data : memwb_alu;
 
-    // WB-to-ID bypass handles simultaneous register write and decode.
-    assign reg_a = rs == 0 ? 32'b0 : (memwb_regwrite && memwb_dest == rs ? wb_value : regfile[rs]);
-    assign reg_b = rt == 0 ? 32'b0 : (memwb_regwrite && memwb_dest == rt ? wb_value : regfile[rt]);
-    // Newest producer wins. A load in EX/MEM contains an address, not its value.
-    wire hit_ex_a = exmem_regwrite && exmem_dest != 0 && exmem_dest == idex_rs;
-    wire hit_ex_b = exmem_regwrite && exmem_dest != 0 && exmem_dest == idex_rt;
-    wire hit_wb_a = memwb_regwrite && memwb_dest != 0 && memwb_dest == idex_rs;
-    wire hit_wb_b = memwb_regwrite && memwb_dest != 0 && memwb_dest == idex_rt;
-    wire [1:0] forwardA = hit_ex_a ? (exmem_memtoreg ? 2'b00 : 2'b10) : (hit_wb_a ? 2'b01 : 2'b00);
-    wire [1:0] forwardB = hit_ex_b ? (exmem_memtoreg ? 2'b00 : 2'b10) : (hit_wb_b ? 2'b01 : 2'b00);
-    assign forward_a = forwardA == 2'b10 ? exmem_alu : forwardA == 2'b01 ? wb_value : idex_a;
-    assign forward_b = forwardB == 2'b10 ? exmem_alu : forwardB == 2'b01 ? wb_value : idex_b;
-    wire uses_rs = ctl_regwrite || ctl_memwrite || ctl_branch;
-    wire uses_rt = (ctl_regwrite && ctl_regdst) || ctl_memwrite || ctl_branch;
-    wire stall = idex_regwrite && idex_memtoreg && idex_rt != 0 &&
-                 ((uses_rs && rs == idex_rt) || (uses_rt && rt == idex_rt));
-
     integer i;
     initial begin
         pc = 0;
         ifid_instruction = 0; ifid_pc4 = 0;
         idex_pc4=0; idex_a=0; idex_b=0; idex_imm=0;
-        idex_rs=0; idex_rt=0; idex_rd=0; idex_regwrite=0; idex_memtoreg=0;
+        idex_rt=0; idex_rd=0; idex_regwrite=0; idex_memtoreg=0;
         idex_memwrite=0; idex_branch=0; idex_alusrc=0; idex_regdst=0; idex_alu=0;
         exmem_alu=0; exmem_store_data=0; exmem_branch_target=0;
         exmem_dest=0; exmem_zero=0; exmem_branch=0;
@@ -142,7 +124,7 @@ module mips_pipeline(input wire clk, input wire rst);
             pc <= 0;
             ifid_instruction <= 0; ifid_pc4 <= 0;
             idex_pc4<=0; idex_a<=0; idex_b<=0; idex_imm<=0;
-            idex_rs<=0; idex_rt<=0; idex_rd<=0; idex_regwrite<=0; idex_memtoreg<=0;
+            idex_rt<=0; idex_rd<=0; idex_regwrite<=0; idex_memtoreg<=0;
             idex_memwrite<=0; idex_branch<=0; idex_alusrc<=0; idex_regdst<=0; idex_alu<=0;
             exmem_alu<=0; exmem_store_data<=0; exmem_branch_target<=0;
             exmem_dest<=0; exmem_zero<=0; exmem_branch<=0;
@@ -163,7 +145,7 @@ module mips_pipeline(input wire clk, input wire rst);
             memwb_memtoreg <= exmem_memtoreg;
             // EX/MEM: flush younger EX instruction when MEM resolves a branch
             exmem_alu <= alu_result;
-            exmem_store_data <= forward_b;
+            exmem_store_data <= idex_b;
             exmem_branch_target <= ex_branch_target;
             exmem_zero <= (alu_result == 0);
             exmem_dest <= ex_dest;
@@ -176,26 +158,19 @@ module mips_pipeline(input wire clk, input wire rst);
             idex_a <= reg_a;
             idex_b <= reg_b;
             idex_imm <= immediate;
-            idex_rs <= rs;
             idex_rt <= rt;
             idex_rd <= rd;
-            idex_regwrite <= (pcsrc || stall) ? 0 : ctl_regwrite;
-            idex_memtoreg <= (pcsrc || stall) ? 0 : ctl_memtoreg;
-            idex_memwrite <= (pcsrc || stall) ? 0 : ctl_memwrite;
-            idex_branch <= (pcsrc || stall) ? 0 : ctl_branch;
+            idex_regwrite <= pcsrc ? 0 : ctl_regwrite;
+            idex_memtoreg <= pcsrc ? 0 : ctl_memtoreg;
+            idex_memwrite <= pcsrc ? 0 : ctl_memwrite;
+            idex_branch <= pcsrc ? 0 : ctl_branch;
             idex_alusrc <= ctl_alusrc;
             idex_regdst <= ctl_regdst;
             idex_alu <= ctl_alu;
             // IF and IF/ID. Flush fetched instruction on taken branch.
-            if (pcsrc) begin
-                pc <= exmem_branch_target;
-                ifid_instruction <= 0;
-                ifid_pc4 <= 0;
-            end else if (!stall) begin
-                pc <= pc_plus4;
-                ifid_instruction <= instruction;
-                ifid_pc4 <= pc_plus4;
-            end
+            pc <= pcsrc ? exmem_branch_target : pc_plus4;
+            ifid_instruction <= pcsrc ? 32'b0 : instruction;
+            ifid_pc4 <= pcsrc ? 32'b0 : pc_plus4;
         end
     end
 endmodule
